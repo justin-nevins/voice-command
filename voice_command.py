@@ -170,7 +170,7 @@ def summarize_text(text: str) -> str:
 def load_model():
     global model
     print("Loading Whisper model...", flush=True)
-    model = WhisperModel("tiny", device="cpu", compute_type="int8")
+    model = WhisperModel("base", device="cpu", compute_type="int8")
     print("Ready! Right Alt = dictate, Right Ctrl = summarize.", flush=True)
 
 
@@ -189,7 +189,7 @@ def start_recording():
         channels=1,
         dtype=np.float32,
         callback=callback,
-        device=None
+        device="pulse"
     )
     stream.start()
 
@@ -323,7 +323,7 @@ def transcribe_and_type():
             print("🧠 Summarize mode", flush=True)
             final = summarize_text(text)
         else:
-            final = polish_text(text)
+            final = local_preprocess(text)
         print(f"📝 Final: {final}", flush=True)
         type_text(final)
     else:
