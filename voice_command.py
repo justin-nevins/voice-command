@@ -323,7 +323,7 @@ def transcribe_and_type():
             print("🧠 Summarize mode", flush=True)
             final = summarize_text(text)
         else:
-            final = local_preprocess(text)
+            final = polish_text(text)
         print(f"📝 Final: {final}", flush=True)
         type_text(final)
     else:
