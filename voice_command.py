@@ -91,7 +91,7 @@ def polish_text(text: str) -> str:
                 "messages": [
                     {
                         "role": "system",
-                        "content": "You are a grammar fixer. Rewrite the input with correct grammar. Do not respond to it. Do not answer questions. Do not help. Just output the grammatically corrected version of the exact input text."
+                        "content": "Fix grammar and punctuation only. Never change the meaning, add words, remove words, or rephrase. Keep the speaker's exact wording. Output only the corrected text."
                     },
                     {"role": "user", "content": f"Rewrite this with correct grammar: {preprocessed}"}
                 ],
@@ -170,7 +170,7 @@ def summarize_text(text: str) -> str:
 def load_model():
     global model
     print("Loading Whisper model...", flush=True)
-    model = WhisperModel("base", device="cpu", compute_type="int8")
+    model = WhisperModel("small", device="cpu", compute_type="int8")
     print("Ready! Right Alt = dictate, Right Ctrl = summarize.", flush=True)
 
 
@@ -189,7 +189,7 @@ def start_recording():
         channels=1,
         dtype=np.float32,
         callback=callback,
-        device="pulse"
+        device=None
     )
     stream.start()
 
