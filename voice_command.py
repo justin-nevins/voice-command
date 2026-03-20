@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Voice-to-text dictation. Right Alt = light cleanup, Right Ctrl = summarize."""
+"""Voice-to-text dictation. Left Alt = light cleanup, Left Ctrl = summarize, Left Shift = prompt builder."""
 
 import os
 import re
@@ -19,13 +19,15 @@ from pynput import keyboard
 
 # Config
 SAMPLE_RATE = 16000
-DICTATE_KEY = keyboard.Key.alt_r   # Right Alt = light cleanup
-SUMMARIZE_KEY = keyboard.Key.ctrl_r  # Right Ctrl = summarize
+DICTATE_KEY = keyboard.Key.alt_l     # Left Alt = light cleanup
+SUMMARIZE_KEY = keyboard.Key.ctrl_l  # Left Ctrl = summarize
+PROMPT_KEY = keyboard.Key.shift_l    # Left Shift = prompt builder
 POLISH_TIMEOUT = 3  # seconds
 
 # Groq config
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = "llama-3.1-8b-instant"
+GROQ_MODEL_LARGE = "llama-3.3-70b-versatile"
 
 # Filler words to remove locally (fast, no API needed)
 FILLER_WORDS = {
@@ -38,7 +40,7 @@ FILLER_WORDS = {
 recording = False
 audio_data = []
 model = None
-active_mode = "dictate"  # "dictate" or "summarize"
+active_mode = "dictate"  # "dictate", "summarize", or "prompt"
 
 
 def local_preprocess(text: str) -> str:
@@ -167,11 +169,65 @@ def summarize_text(text: str) -> str:
     return polish_text(text)  # Fall back to light polish
 
 
+def build_prompt(text: str) -> str:
+    """Turn spoken intent into a well-structured Claude prompt using Groq 70B."""
+    preprocessed = local_preprocess(text)
+
+    try:
+        response = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": GROQ_MODEL_LARGE,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a prompt engineer. The user will describe what they want to accomplish "
+                            "by speaking aloud. Turn their spoken intent into a well-structured prompt "
+                            "optimized for Claude (Anthropic).\n\n"
+                            "Follow these principles:\n"
+                            "- Use direct, imperative language (\"Write...\", \"Create...\", \"Analyze...\")\n"
+                            "- Be specific about the task, constraints, and expected output format\n"
+                            "- Include relevant context the user implied but didn't state explicitly\n"
+                            "- Use XML tags like <context>, <requirements>, <output_format> when the "
+                            "prompt benefits from clear structure\n"
+                            "- Add constraints that prevent common failure modes (e.g. \"Do not include...\", "
+                            "\"Keep it under...\", \"Focus only on...\")\n"
+                            "- If the user's intent implies a role, set it at the top "
+                            "(e.g. \"You are a senior backend engineer...\")\n\n"
+                            "Output ONLY the prompt. No commentary, no explanation, no preamble."
+                        ),
+                    },
+                    {"role": "user", "content": f"Turn this into a Claude prompt:\n\n{preprocessed}"},
+                ],
+                "temperature": 0.4,
+                "max_tokens": 1500,
+            },
+            timeout=10,
+        )
+        if response.status_code == 200:
+            result = response.json()["choices"][0]["message"]["content"].strip()
+            if result:
+                print(f"✨ Prompt built", flush=True)
+                return result
+        print(f"⚠️ Groq prompt build failed, using polish", flush=True)
+    except requests.Timeout:
+        print(f"⏱️ Groq timeout on prompt build", flush=True)
+    except Exception as e:
+        print(f"⚠️ Groq error: {e}", flush=True)
+
+    return polish_text(text)  # Fall back to light polish
+
+
 def load_model():
     global model
     print("Loading Whisper model...", flush=True)
     model = WhisperModel("small", device="cpu", compute_type="int8")
-    print("Ready! Right Alt = dictate, Right Ctrl = summarize.", flush=True)
+    print("Ready! Left Alt = dictate, Left Ctrl = summarize, Left Shift = prompt builder.", flush=True)
 
 
 def start_recording():
@@ -322,6 +378,9 @@ def transcribe_and_type():
         if active_mode == "summarize":
             print("🧠 Summarize mode", flush=True)
             final = summarize_text(text)
+        elif active_mode == "prompt":
+            print("🛠️ Prompt builder mode", flush=True)
+            final = build_prompt(text)
         else:
             final = polish_text(text)
         print(f"📝 Final: {final}", flush=True)
@@ -332,14 +391,19 @@ def transcribe_and_type():
 
 def on_press(key):
     global recording, active_mode
-    if not recording and key in (DICTATE_KEY, SUMMARIZE_KEY):
-        active_mode = "summarize" if key == SUMMARIZE_KEY else "dictate"
+    if not recording and key in (DICTATE_KEY, SUMMARIZE_KEY, PROMPT_KEY):
+        if key == SUMMARIZE_KEY:
+            active_mode = "summarize"
+        elif key == PROMPT_KEY:
+            active_mode = "prompt"
+        else:
+            active_mode = "dictate"
         threading.Thread(target=start_recording, daemon=True).start()
 
 
 def on_release(key):
     global recording
-    if key in (DICTATE_KEY, SUMMARIZE_KEY) and recording:
+    if key in (DICTATE_KEY, SUMMARIZE_KEY, PROMPT_KEY) and recording:
         stop_recording()
         threading.Thread(target=transcribe_and_type, daemon=True).start()
 
