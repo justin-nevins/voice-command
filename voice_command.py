@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Voice-to-text dictation. Left Alt = light cleanup, Left Ctrl = summarize, Left Shift = prompt builder."""
+"""Voice-to-text dictation for Wayland. Left Alt = dictate, Left Ctrl = summarize, Left Shift = prompt builder."""
 
 import os
 import re
@@ -15,14 +15,23 @@ import requests
 import numpy as np
 import sounddevice as sd
 from faster_whisper import WhisperModel
-from pynput import keyboard
+import evdev
+from evdev import ecodes
 
 # Config
 SAMPLE_RATE = 16000
-DICTATE_KEY = keyboard.Key.alt_l     # Left Alt = light cleanup
-SUMMARIZE_KEY = keyboard.Key.ctrl_l  # Left Ctrl = summarize
-PROMPT_KEY = keyboard.Key.shift_l    # Left Shift = prompt builder
 POLISH_TIMEOUT = 3  # seconds
+
+# Key mappings (evdev keycodes)
+DICTATE_KEY = ecodes.KEY_LEFTALT
+SUMMARIZE_KEY = ecodes.KEY_LEFTCTRL
+PROMPT_KEY = ecodes.KEY_LEFTSHIFT
+
+KEY_NAMES = {
+    DICTATE_KEY: "Left Alt (dictate)",
+    SUMMARIZE_KEY: "Left Ctrl (summarize)",
+    PROMPT_KEY: "Left Shift (prompt)",
+}
 
 # Groq config
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
@@ -48,13 +57,9 @@ def local_preprocess(text: str) -> str:
     if not text:
         return text
 
-    # Lowercase for matching, but preserve original
-    lower = text.lower()
-
     # Remove filler words (case insensitive)
     result = text
     for filler in sorted(FILLER_WORDS, key=len, reverse=True):
-        # Match filler words with word boundaries
         pattern = re.compile(r'\b' + re.escape(filler) + r'\b', re.IGNORECASE)
         result = pattern.sub('', result)
 
@@ -74,10 +79,8 @@ def local_preprocess(text: str) -> str:
 
 def polish_text(text: str) -> str:
     """Clean up transcribed text using Groq. Falls back to local preprocessing."""
-    # First do local preprocessing
     preprocessed = local_preprocess(text)
 
-    # If text is short or simple, skip Groq
     if len(preprocessed.split()) < 5:
         return preprocessed
 
@@ -104,11 +107,8 @@ def polish_text(text: str) -> str:
         )
         if response.status_code == 200:
             result = response.json()["choices"][0]["message"]["content"].strip()
-            # Sanity check - if result is way longer than input, Groq went crazy
             if result and len(result) < len(preprocessed) * 2:
-                # Check it's not code or a list
                 if not result.startswith("```") and not result.startswith("1.") and not result.startswith("-"):
-                    # Check it's not a response (starts with "I'd", "I can", "I will", etc.)
                     lower_result = result.lower()
                     response_starts = ["i'd", "i can", "i will", "i would", "i'm happy", "sure,", "of course", "certainly"]
                     is_response = any(lower_result.startswith(rs) for rs in response_starts)
@@ -121,7 +121,7 @@ def polish_text(text: str) -> str:
     except Exception as e:
         print(f"⚠️ Groq error: {e}", flush=True)
 
-    return preprocessed  # Fall back to local preprocessing
+    return preprocessed
 
 
 def summarize_text(text: str) -> str:
@@ -166,7 +166,7 @@ def summarize_text(text: str) -> str:
     except Exception as e:
         print(f"⚠️ Groq error: {e}", flush=True)
 
-    return polish_text(text)  # Fall back to light polish
+    return polish_text(text)
 
 
 def build_prompt(text: str) -> str:
@@ -220,7 +220,7 @@ def build_prompt(text: str) -> str:
     except Exception as e:
         print(f"⚠️ Groq error: {e}", flush=True)
 
-    return polish_text(text)  # Fall back to light polish
+    return polish_text(text)
 
 
 def load_model():
@@ -261,40 +261,12 @@ def stop_recording():
     recording = False
 
 
-TERMINAL_CLASSES = {
-    "gnome-terminal", "konsole", "xterm", "urxvt", "alacritty", "kitty",
-    "terminator", "tilix", "sakura", "st", "xfce4-terminal", "lxterminal",
-    "mate-terminal", "terminology", "wezterm", "foot", "contour",
-}
-
-
-def is_terminal_focused() -> bool:
-    """Check if the focused window is a terminal (needs Ctrl+Shift+V instead of Ctrl+V)."""
-    try:
-        # Get focused window ID
-        win_id = subprocess.run(
-            ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
-            capture_output=True, text=True, timeout=2
-        ).stdout.strip().split()[-1]
-
-        # Get its WM_CLASS
-        wm_class = subprocess.run(
-            ["xprop", "-id", win_id, "WM_CLASS"],
-            capture_output=True, text=True, timeout=2
-        ).stdout.lower()
-
-        return any(t in wm_class for t in TERMINAL_CLASSES)
-    except Exception:
-        return False
-
-
 def type_text(text: str):
-    """Type text into the focused window. Uses clipboard paste for reliability,
-    falls back to character-by-character typing."""
+    """Type text into the focused window using wl-clipboard + wtype (Wayland-native)."""
     # Save current clipboard
     try:
         old_clip = subprocess.run(
-            ["xclip", "-selection", "clipboard", "-o"],
+            ["wl-paste", "--no-newline"],
             capture_output=True, text=True, timeout=2
         ).stdout
     except Exception:
@@ -303,50 +275,36 @@ def type_text(text: str):
     try:
         # Copy text to clipboard
         proc = subprocess.Popen(
-            ["xclip", "-selection", "clipboard"],
+            ["wl-copy"],
             stdin=subprocess.PIPE
         )
         proc.communicate(input=text.encode("utf-8"), timeout=2)
 
-        # Detect if focused window is a terminal
-        from pynput.keyboard import Controller, Key
-        kb = Controller()
+        # Paste via wtype (simulates Ctrl+V)
         time.sleep(0.05)
-
-        if is_terminal_focused():
-            # Terminals use Ctrl+Shift+V
-            kb.press(Key.ctrl_l)
-            kb.press(Key.shift_l)
-            kb.press('v')
-            kb.release('v')
-            kb.release(Key.shift_l)
-            kb.release(Key.ctrl_l)
-            print("📋 Pasted via Ctrl+Shift+V (terminal)", flush=True)
-        else:
-            # GUI apps use Ctrl+V
-            kb.press(Key.ctrl_l)
-            kb.press('v')
-            kb.release('v')
-            kb.release(Key.ctrl_l)
-            print("📋 Pasted via Ctrl+V (GUI)", flush=True)
+        subprocess.run(
+            ["wtype", "-M", "ctrl", "-P", "v", "-p", "v", "-m", "ctrl"],
+            timeout=2
+        )
+        print("📋 Pasted via wtype (Wayland)", flush=True)
 
         time.sleep(0.1)
 
         # Restore previous clipboard
         if old_clip is not None:
             restore = subprocess.Popen(
-                ["xclip", "-selection", "clipboard"],
+                ["wl-copy"],
                 stdin=subprocess.PIPE
             )
             restore.communicate(input=old_clip.encode("utf-8"), timeout=2)
 
     except Exception as e:
-        print(f"⚠️ Clipboard failed ({e}), falling back to keystrokes", flush=True)
-        from pynput.keyboard import Controller
-        kb = Controller()
-        for char in text:
-            kb.type(char)
-            time.sleep(0.01)
+        print(f"⚠️ Clipboard paste failed ({e}), trying wtype direct", flush=True)
+        try:
+            # Fall back to typing character by character via wtype
+            subprocess.run(["wtype", "--", text], timeout=10)
+        except Exception as e2:
+            print(f"⚠️ wtype also failed: {e2}", flush=True)
 
 
 def transcribe_and_type():
@@ -354,10 +312,8 @@ def transcribe_and_type():
         print("No audio recorded", flush=True)
         return
 
-    # Combine audio chunks
     audio = np.concatenate(audio_data, axis=0).flatten()
 
-    # Save to temp wav file
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         wav_path = f.name
         with wave.open(wav_path, "wb") as wf:
@@ -366,11 +322,9 @@ def transcribe_and_type():
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes((audio * 32767).astype(np.int16).tobytes())
 
-    # Transcribe
     segments, _ = model.transcribe(wav_path, language="en")
     text = " ".join(seg.text.strip() for seg in segments).strip()
 
-    # Clean up
     Path(wav_path).unlink()
 
     if text:
@@ -389,23 +343,29 @@ def transcribe_and_type():
         print("(No speech detected)", flush=True)
 
 
-def on_press(key):
-    global recording, active_mode
-    if not recording and key in (DICTATE_KEY, SUMMARIZE_KEY, PROMPT_KEY):
-        if key == SUMMARIZE_KEY:
-            active_mode = "summarize"
-        elif key == PROMPT_KEY:
-            active_mode = "prompt"
-        else:
-            active_mode = "dictate"
-        threading.Thread(target=start_recording, daemon=True).start()
+def find_keyboard_device():
+    """Find the keyboard input device for evdev."""
+    devices = [evdev.InputDevice(path) for path in evdev.list_devices()]
+    keyboards = []
+    for dev in devices:
+        caps = dev.capabilities(verbose=False)
+        # Check if device has EV_KEY and has typical keyboard keys
+        if ecodes.EV_KEY in caps:
+            keys = caps[ecodes.EV_KEY]
+            if ecodes.KEY_A in keys and ecodes.KEY_Z in keys:
+                keyboards.append(dev)
 
+    if not keyboards:
+        print("No keyboard device found!", flush=True)
+        print("Make sure you're in the 'input' group: sudo usermod -aG input $USER", flush=True)
+        print("Then log out and back in (or use: newgrp input)", flush=True)
+        sys.exit(1)
 
-def on_release(key):
-    global recording
-    if key in (DICTATE_KEY, SUMMARIZE_KEY, PROMPT_KEY) and recording:
-        stop_recording()
-        threading.Thread(target=transcribe_and_type, daemon=True).start()
+    # Prefer devices with "keyboard" in the name
+    for kb in keyboards:
+        if "keyboard" in kb.name.lower():
+            return kb
+    return keyboards[0]
 
 
 def main():
@@ -416,13 +376,56 @@ def main():
         print("Then run:  export GROQ_API_KEY=your_key_here")
         sys.exit(1)
 
+    # Check for Wayland tools
+    for tool in ["wl-copy", "wl-paste", "wtype"]:
+        if not any((Path(d) / tool).exists() for d in os.environ.get("PATH", "").split(":")):
+            print(f"Error: {tool} not found. Install: sudo apt install wl-clipboard wtype")
+            sys.exit(1)
+
     load_model()
 
-    with keyboard.Listener(on_press=on_press, on_release=on_release) as listener:
-        try:
-            listener.join()
-        except KeyboardInterrupt:
-            print("\nBye!")
+    keyboard_dev = find_keyboard_device()
+    print(f"Using keyboard: {keyboard_dev.name} ({keyboard_dev.path})", flush=True)
+
+    # Grab the device so key events don't pass through to the desktop while recording
+    # We use a non-grabbing approach to avoid swallowing normal typing
+    global recording, active_mode
+
+    hotkeys = {DICTATE_KEY, SUMMARIZE_KEY, PROMPT_KEY}
+    held_key = None
+
+    try:
+        for event in keyboard_dev.read_loop():
+            if event.type != ecodes.EV_KEY:
+                continue
+
+            key_event = evdev.categorize(event)
+
+            if key_event.keycode in ("KEY_LEFTALT", "KEY_LEFTCTRL", "KEY_LEFTSHIFT"):
+                keycode = event.code
+
+                if event.value == 1 and not recording:  # Key down
+                    held_key = keycode
+                    if keycode == SUMMARIZE_KEY:
+                        active_mode = "summarize"
+                    elif keycode == PROMPT_KEY:
+                        active_mode = "prompt"
+                    else:
+                        active_mode = "dictate"
+                    threading.Thread(target=start_recording, daemon=True).start()
+
+                elif event.value == 0 and recording and keycode == held_key:  # Key up
+                    held_key = None
+                    stop_recording()
+                    threading.Thread(target=transcribe_and_type, daemon=True).start()
+
+    except KeyboardInterrupt:
+        print("\nBye!")
+    except PermissionError:
+        print("Permission denied reading keyboard device.", flush=True)
+        print("Add yourself to the input group: sudo usermod -aG input $USER", flush=True)
+        print("Then: newgrp input", flush=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

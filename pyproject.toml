@@ -10,7 +10,7 @@ dependencies = [
     "numpy>=1.24.0",
     "sounddevice>=0.4.6",
     "faster-whisper>=0.9.0",
-    "pynput>=1.7.6",
+    "evdev>=1.6.0",
 ]
 
 [project.scripts]
