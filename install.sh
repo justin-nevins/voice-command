@@ -6,7 +6,7 @@ echo
 
 # Check OS
 if [[ "$(uname)" != "Linux" ]]; then
-    echo "Error: Voice Command only supports Linux (X11)."
+    echo "Error: Voice Command only supports Linux."
     exit 1
 fi
 
@@ -25,8 +25,7 @@ echo "Python 3.$PY_VERSION found."
 
 # Check system dependencies
 MISSING=()
-command -v xclip &>/dev/null || MISSING+=("xclip")
-command -v xprop &>/dev/null || MISSING+=("x11-utils")
+command -v wtype &>/dev/null || MISSING+=("wtype")
 dpkg -s portaudio19-dev &>/dev/null 2>&1 || MISSING+=("portaudio19-dev")
 
 if [ ${#MISSING[@]} -gt 0 ]; then
@@ -54,6 +53,14 @@ pip install --upgrade pip -q
 pip install -e . -q
 echo "Dependencies installed."
 
+if ! id -nG "$USER" | grep -qw input; then
+    echo
+    echo "Note: your user is not in the 'input' group."
+    echo "Voice Command needs that to read keyboard events."
+    echo "Run: sudo usermod -aG input $USER"
+    echo "Then log out and back in before using the app."
+fi
+
 # Check for GROQ_API_KEY
 echo
 if [ -z "$GROQ_API_KEY" ]; then
@@ -80,6 +87,13 @@ echo "  source venv/bin/activate"
 echo "  voice-command"
 echo
 echo "Controls:"
-echo "  Hold Right Alt   = dictate (light grammar cleanup)"
-echo "  Hold Right Ctrl  = summarize (condense spoken thoughts)"
+echo "  Hold Page Up     = dictate"
+echo "  Hold Page Down   = summarize"
+echo "  Hold End         = prompt builder"
 echo "  Ctrl+C           = quit"
+echo
+echo "Autostart (optional):"
+echo "  mkdir -p ~/.config/systemd/user"
+echo "  cp voice-command.service ~/.config/systemd/user/"
+echo "  systemctl --user daemon-reload"
+echo "  systemctl --user enable --now voice-command.service"

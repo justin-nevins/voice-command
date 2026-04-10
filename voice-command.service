@@ -1,0 +1,19 @@
+[Unit]
+Description=Voice Command - Push-to-talk dictation
+After=graphical-session.target
+PartOf=graphical-session.target
+Wants=ydotoold.service
+After=ydotoold.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/justin/projects/voice-command
+ExecStart=/home/justin/projects/voice-command/venv/bin/python /home/justin/projects/voice-command/voice_command.py
+Restart=on-failure
+RestartSec=5
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_RUNTIME_DIR=%t
+EnvironmentFile=/home/justin/projects/voice-command/.env
+
+[Install]
+WantedBy=graphical-session.target

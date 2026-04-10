@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Voice-to-text dictation for Wayland. Page Up = dictate, Page Down = summarize, End = prompt builder."""
+"""Voice-to-text dictation for Wayland."""
 
 import os
 import re
@@ -11,16 +11,21 @@ import time
 import wave
 from pathlib import Path
 
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).parent / ".env")
+
 import requests
 import numpy as np
 import sounddevice as sd
-from faster_whisper import WhisperModel
 import evdev
 from evdev import ecodes
 
 # Config
 SAMPLE_RATE = 16000
 POLISH_TIMEOUT = 3  # seconds
+WHISPER_MODEL_SIZE = "small"
+OUTPUT_MODE = os.environ.get("VOICE_COMMAND_OUTPUT_MODE", "clipboard").lower()
+CLIPBOARD_VERIFY_TIMEOUT = 2.0
 
 # Key mappings (evdev keycodes)
 DICTATE_KEY = ecodes.KEY_PAGEUP
@@ -47,9 +52,11 @@ FILLER_WORDS = {
 
 # State
 recording = False
-audio_data = []
-model = None
 active_mode = "dictate"  # "dictate", "summarize", or "prompt"
+recording_stop_event = None
+state_lock = threading.Lock()
+typing_lock = threading.Lock()
+last_type_time = 0.0
 
 
 def local_preprocess(text: str) -> str:
@@ -223,86 +230,185 @@ def build_prompt(text: str) -> str:
     return polish_text(text)
 
 
+whisper_model = None
+
 def load_model():
-    global model
-    print("Loading Whisper model...", flush=True)
-    model = WhisperModel("small", device="cpu", compute_type="int8")
-    print("Ready! Page Up = dictate, Page Down = summarize, End = prompt builder.", flush=True)
+    """Load faster-whisper model into memory."""
+    global whisper_model
+    from faster_whisper import WhisperModel
+    print(f"Loading faster-whisper ({WHISPER_MODEL_SIZE})...", flush=True)
+    whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
+    print("Whisper model loaded.", flush=True)
+    print("Ready! Hold Page Up to dictate, Page Down to summarize, End for prompt builder.", flush=True)
 
 
-def start_recording():
-    global recording, audio_data
+def start_recording(stop_event: threading.Event, mode: str):
+    global recording
     audio_data = []
-    recording = True
     print("🎤 Recording...", flush=True)
 
     def callback(indata, frames, time, status):
-        if recording:
+        if not stop_event.is_set():
             audio_data.append(indata.copy())
+        if status:
+            print(f"Audio status: {status}", flush=True)
 
-    stream = sd.InputStream(
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype=np.float32,
-        callback=callback,
-        device=None
-    )
-    stream.start()
+    try:
+        stream = sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype=np.float32,
+            callback=callback,
+            device=None,
+        )
+        stream.start()
+    except Exception as e:
+        with state_lock:
+            recording = False
+        print(f"Audio input failed: {e}", flush=True)
+        return
 
-    while recording:
+    while not stop_event.is_set():
         sd.sleep(100)
 
     stream.stop()
     stream.close()
+    with state_lock:
+        recording = False
+    threading.Thread(
+        target=transcribe_and_type,
+        args=(audio_data, mode),
+        daemon=True,
+    ).start()
 
 
 def stop_recording():
-    global recording
-    recording = False
+    global recording_stop_event
+    if recording_stop_event is not None:
+        recording_stop_event.set()
 
 
 def type_text(text: str, keyboard_dev=None):
-    """Type text into the focused window using wl-clipboard + wtype (Wayland-native)."""
-    # Ungrab keyboard so simulated keypresses reach the desktop
-    if keyboard_dev:
-        try:
-            keyboard_dev.ungrab()
-        except Exception:
-            pass
+    """Deliver dictated text using the configured output mode."""
+    global last_type_time
+    with typing_lock:
+        now = time.monotonic()
+        if now - last_type_time < 0.75:
+            print("Skipping duplicate type within cooldown window", flush=True)
+            return
+        last_type_time = now
 
+        if OUTPUT_MODE == "clipboard":
+            if copy_to_clipboard(text):
+                type_with_ydotool(text)
+                send_notification(text)
+            return
+
+        try:
+            subprocess.run(
+                ["wtype", "--", text],
+                check=True,
+                timeout=max(5, len(text) // 20 + 2),
+                stderr=subprocess.PIPE,
+            )
+            print("Typed text", flush=True)
+        except subprocess.CalledProcessError as e:
+            stderr = e.stderr.decode("utf-8", errors="ignore").strip()
+            if "virtual keyboard protocol" in stderr:
+                print("wtype unsupported by compositor, falling back to ydotool typing", flush=True)
+                type_with_ydotool(text)
+            else:
+                print(f"⚠️ Typing failed: {stderr}", flush=True)
+        except Exception as e:
+            print(f"⚠️ Typing failed: {e}", flush=True)
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copy text to the Wayland clipboard."""
     try:
-        # Copy text to clipboard
         proc = subprocess.Popen(
-            ["wl-copy", "--"],
-            stdin=subprocess.PIPE
+            ["wl-copy", "--type", "text/plain"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-        proc.communicate(input=text.encode("utf-8"), timeout=2)
+        assert proc.stdin is not None
+        proc.stdin.write(text.encode("utf-8"))
+        proc.stdin.close()
 
-        # Small delay for clipboard to settle
-        time.sleep(0.1)
+        deadline = time.monotonic() + CLIPBOARD_VERIFY_TIMEOUT
+        last_error = ""
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and proc.returncode != 0:
+                err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                print(f"⚠️ Clipboard copy failed: {err or f'exit {proc.returncode}'}", flush=True)
+                return False
 
-        # Paste via ydotool (simulates Ctrl+V at kernel level)
-        subprocess.run(
-            ["ydotool", "key", "ctrl+v"],
-            timeout=2, stderr=subprocess.DEVNULL
-        )
-        print("📋 Pasted", flush=True)
+            result = subprocess.run(
+                ["wl-paste", "--no-newline"],
+                timeout=0.5,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if result.returncode == 0 and result.stdout.decode("utf-8", errors="replace") == text:
+                print("Copied to clipboard", flush=True)
+                return True
+            last_error = result.stderr.decode("utf-8", errors="ignore").strip()
+            time.sleep(0.05)
 
+        if proc.poll() is not None and proc.returncode != 0:
+            err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+            print(f"⚠️ Clipboard copy failed: {err or f'exit {proc.returncode}'}", flush=True)
+            return False
+
+        print(f"⚠️ Clipboard did not verify before timeout: {last_error or 'clipboard still stale'}", flush=True)
+        return False
     except Exception as e:
-        print(f"⚠️ Paste failed: {e}", flush=True)
-
-    # Re-grab keyboard
-    if keyboard_dev:
-        time.sleep(0.1)
-        try:
-            keyboard_dev.grab()
-        except Exception:
-            pass
+        print(f"⚠️ Clipboard copy failed: {e}", flush=True)
+        return False
 
 
-keyboard_device_ref = None  # set in main()
+def send_notification(text: str):
+    """Show a short desktop notification with clipboard status."""
+    preview = text if len(text) <= 120 else text[:117] + "..."
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "Voice Command", "Copied to clipboard", preview],
+            timeout=2,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
 
-def transcribe_and_type():
+
+def type_with_ydotool(text: str):
+    """Fallback path for compositors that block wtype."""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+            f.write(text)
+            temp_path = f.name
+
+        result = subprocess.run(
+            ["ydotool", "type", "--key-delay", "4", "--file", temp_path],
+            timeout=max(5, len(text) // 20 + 2),
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            print("Typed via ydotool fallback", flush=True)
+            return
+        err = (result.stderr or result.stdout or "").strip()
+        print(f"⚠️ ydotool typing failed: {err or f'exit {result.returncode}'}", flush=True)
+    except Exception as e:
+        print(f"⚠️ ydotool typing failed: {e}", flush=True)
+    finally:
+        if temp_path:
+            Path(temp_path).unlink(missing_ok=True)
+
+
+def transcribe_and_type(audio_data, mode: str):
     if not audio_data:
         print("No audio recorded", flush=True)
         return
@@ -317,36 +423,50 @@ def transcribe_and_type():
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes((audio * 32767).astype(np.int16).tobytes())
 
-    segments, _ = model.transcribe(wav_path, language="en")
-    text = " ".join(seg.text.strip() for seg in segments).strip()
+    try:
+        segments, _ = whisper_model.transcribe(wav_path, beam_size=1, language="en")
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+    except Exception as e:
+        print(f"Whisper error: {e}", flush=True)
+        text = ""
 
-    Path(wav_path).unlink()
+    Path(wav_path).unlink(missing_ok=True)
 
     if text:
-        print(f"📝 Raw: {text}", flush=True)
-        if active_mode == "summarize":
-            print("🧠 Summarize mode", flush=True)
+        print(f"Raw: {text}", flush=True)
+        if mode == "dictate":
+            final = polish_text(text) if GROQ_API_KEY else local_preprocess(text)
+        elif mode == "polish":
+            print("Polish mode", flush=True)
+            final = polish_text(text)
+        elif mode == "summarize":
+            print("Summarize mode", flush=True)
             final = summarize_text(text)
-        elif active_mode == "prompt":
-            print("🛠️ Prompt builder mode", flush=True)
+        elif mode == "prompt":
+            print("Prompt builder mode", flush=True)
             final = build_prompt(text)
         else:
-            final = polish_text(text)
-        print(f"📝 Final: {final}", flush=True)
-        type_text(final, keyboard_dev=keyboard_device_ref)
+            final = local_preprocess(text)
+        print(f"Final: {final}", flush=True)
+        type_text(final)
     else:
         print("(No speech detected)", flush=True)
 
 
-def find_keyboard_device():
-    """Find the keyboard input device for evdev."""
+def find_keyboard_devices():
+    """Find physical keyboard input devices for evdev."""
     devices = [evdev.InputDevice(path) for path in evdev.list_devices()]
     keyboards = []
     for dev in devices:
         caps = dev.capabilities(verbose=False)
         if ecodes.EV_KEY in caps:
             keys = caps[ecodes.EV_KEY]
-            if ecodes.KEY_A in keys and ecodes.KEY_Z in keys:
+            if (
+                ecodes.KEY_A in keys
+                and ecodes.KEY_Z in keys
+                and "voice-command-passthrough" not in dev.name.lower()
+                and "ydotoold virtual device" not in dev.name.lower()
+            ):
                 keyboards.append(dev)
 
     if not keyboards:
@@ -355,93 +475,85 @@ def find_keyboard_device():
         print("Then log out and back in (or use: newgrp input)", flush=True)
         sys.exit(1)
 
-    if len(keyboards) > 1:
-        import select
-        print("Multiple keyboards found. Press any key to auto-detect...", flush=True)
-        while True:
-            r, _, _ = select.select([kb.fd for kb in keyboards], [], [], 10)
-            if not r:
-                detected_path = keyboards[0].path
-                break
-            for kb in keyboards:
-                if kb.fd in r:
-                    detected_path = kb.path
-                    break
-            else:
-                continue
-            break
-
-        # Close all devices and reopen the detected one fresh
-        for kb in keyboards:
-            kb.close()
-        return evdev.InputDevice(detected_path)
-
-    return keyboards[0]
+    return keyboards
 
 
 def main():
     if not GROQ_API_KEY:
-        print("Error: GROQ_API_KEY environment variable is not set.")
+        print("Warning: GROQ_API_KEY not set. Polish, summarize, and prompt modes disabled.")
+        print("Dictation will still work with local cleanup.")
         print()
-        print("Get a free API key at https://console.groq.com/keys")
-        print("Then run:  export GROQ_API_KEY=your_key_here")
-        sys.exit(1)
 
     # Check for Wayland tools
-    for tool in ["wl-copy", "wl-paste", "wtype"]:
+    tools = ["wl-copy", "wl-paste", "ydotool"]
+    if OUTPUT_MODE != "clipboard":
+        tools.append("wtype")
+    if any((Path(d) / "notify-send").exists() for d in os.environ.get("PATH", "").split(":")):
+        pass
+    for tool in tools:
         if not any((Path(d) / tool).exists() for d in os.environ.get("PATH", "").split(":")):
-            print(f"Error: {tool} not found. Install: sudo apt install wl-clipboard wtype")
+            print(f"Error: {tool} not found.", flush=True)
             sys.exit(1)
 
     load_model()
+    print(f"Output mode: {OUTPUT_MODE}", flush=True)
 
-    global keyboard_device_ref
-    keyboard_dev = find_keyboard_device()
-    keyboard_device_ref = keyboard_dev
-    print(f"Keyboard: {keyboard_dev.name}", flush=True)
+    keyboard_devs = find_keyboard_devices()
+    print("Listening on keyboards:", flush=True)
+    for dev in keyboard_devs:
+        print(f"  {dev.path}: {dev.name}", flush=True)
 
-    # Grab the keyboard so we can intercept hotkeys without them reaching the desktop.
-    # We re-emit all non-hotkey events through a virtual keyboard (UInput) so normal
-    # typing is unaffected.
     global recording, active_mode
 
     hotkeys = {DICTATE_KEY, SUMMARIZE_KEY, PROMPT_KEY}
+    held_device = None
     held_key = None
 
-    ui = evdev.UInput.from_device(keyboard_dev, name="voice-command-passthrough")
-    keyboard_dev.grab()
-
     try:
-        for event in keyboard_dev.read_loop():
-            # Pass through everything except our hotkeys
-            if event.type != ecodes.EV_KEY:
-                ui.write_event(event)
-                ui.syn()
-                continue
+        import select
+        fd_to_dev = {dev.fd: dev for dev in keyboard_devs}
+        while True:
+            ready, _, _ = select.select(list(fd_to_dev), [], [])
+            for fd in ready:
+                dev = fd_to_dev[fd]
+                for event in dev.read():
+                    if event.type != ecodes.EV_KEY or event.code not in hotkeys:
+                        continue
 
-            if event.code not in hotkeys:
-                ui.write_event(event)
-                ui.syn()
-                continue
+                    if event.value == 2:
+                        continue
 
-            # Ignore key repeat events (value=2)
-            if event.value == 2:
-                continue
+                    if event.value == 1:
+                        with state_lock:
+                            if recording:
+                                continue
+                            recording = True
+                            held_device = dev.path
+                            held_key = event.code
+                            if event.code == SUMMARIZE_KEY:
+                                active_mode = "summarize"
+                            elif event.code == PROMPT_KEY:
+                                active_mode = "prompt"
+                            else:
+                                active_mode = "dictate"
+                            global recording_stop_event
+                            recording_stop_event = threading.Event()
+                            mode = active_mode
+                        threading.Thread(
+                            target=start_recording,
+                            args=(recording_stop_event, mode),
+                            daemon=True,
+                        ).start()
 
-            if event.value == 1 and not recording:  # Key down
-                held_key = event.code
-                if event.code == SUMMARIZE_KEY:
-                    active_mode = "summarize"
-                elif event.code == PROMPT_KEY:
-                    active_mode = "prompt"
-                else:
-                    active_mode = "dictate"
-                threading.Thread(target=start_recording, daemon=True).start()
-
-            elif event.value == 0 and recording and event.code == held_key:  # Key up
-                held_key = None
-                stop_recording()
-                threading.Thread(target=transcribe_and_type, daemon=True).start()
+                    elif (
+                        event.value == 0
+                        and recording
+                        and event.code == held_key
+                        and dev.path == held_device
+                    ):
+                        held_key = None
+                        held_device = None
+                        stop_recording()
 
     except KeyboardInterrupt:
         print("\nBye!")
@@ -451,11 +563,11 @@ def main():
         print("Then: newgrp input", flush=True)
         sys.exit(1)
     finally:
-        try:
-            keyboard_dev.ungrab()
-        except Exception:
-            pass
-        ui.close()
+        for dev in keyboard_devs:
+            try:
+                dev.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
