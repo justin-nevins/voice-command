@@ -6,14 +6,16 @@ Uses local [Whisper](https://github.com/SYSTRAN/faster-whisper) for speech-to-te
 
 ## How It Works
 
-1. Hold **Right Alt** (dictate) or **Right Ctrl** (summarize)
+1. Hold **Right Alt** (dictate), **Right Ctrl** (summarize), or **Menu/Application** (prompt)
 2. Speak into your microphone
 3. Release the key
-4. Text is transcribed locally by Whisper, cleaned up by Groq, and pasted into your active window
+4. Text is transcribed locally by Whisper, cleaned up by Groq, copied to the clipboard, and then pasted into your active window
 
 **Dictate mode** (Right Alt): Light grammar and filler word cleanup — good for typing messages, notes, code comments.
 
 **Summarize mode** (Right Ctrl): Condenses rambling speech into concise text — good for turning thoughts into clear writing.
+
+**Prompt mode** (Menu/Application): Turns spoken intent into a structured Claude prompt.
 
 ## Requirements
 
@@ -98,7 +100,18 @@ source ~/.bashrc
 |-----|------|-------------|
 | Hold Right Alt | Dictate | Light cleanup — fixes grammar, removes filler words |
 | Hold Right Ctrl | Summarize | Condenses speech into concise text |
+| Hold Menu/Application | Prompt | Builds a structured Claude prompt from spoken intent |
 | Ctrl+C | — | Quit |
+
+You can override the defaults with environment variables:
+
+```bash
+export VOICE_COMMAND_DICTATE_KEY=KEY_RIGHTALT
+export VOICE_COMMAND_SUMMARIZE_KEY=KEY_RIGHTCTRL
+export VOICE_COMMAND_PROMPT_KEY=KEY_MENU
+```
+
+The values can be full evdev names like `KEY_F8`, short names like `F8`, or raw numeric key codes. `Fn` is usually handled in firmware on Linux laptops, so it often does not show up as a usable `evdev` key.
 
 ## Architecture
 
@@ -145,7 +158,25 @@ source ~/.bashrc
 
 5. **Groq summarize** (summarize mode): Same API but with a summarization prompt. Useful when you're rambling through an idea and want it condensed.
 
-6. **Paste**: The final text is copied to the clipboard via `xclip`. The script detects whether the focused window is a terminal (by checking `WM_CLASS` via `xprop`) and uses the correct paste shortcut — Ctrl+Shift+V for terminals, Ctrl+V for everything else. Your previous clipboard contents are saved and restored after pasting.
+6. **Paste**: In the default `clipboard` output mode, the final text is copied to the Wayland clipboard with `wl-copy` and then pasted with `wtype` using a configurable shortcut. If auto-paste is unavailable, the text stays on the clipboard for manual `Ctrl+V`.
+
+### Output configuration
+
+The default delivery path is:
+
+- `VOICE_COMMAND_OUTPUT_MODE=clipboard`
+- `VOICE_COMMAND_PASTE_SHORTCUT=ctrl+v`
+- `VOICE_COMMAND_AUTO_PASTE=1`
+
+Useful overrides:
+
+```bash
+export VOICE_COMMAND_OUTPUT_MODE=clipboard
+export VOICE_COMMAND_PASTE_SHORTCUT=ctrl+shift+v
+export VOICE_COMMAND_AUTO_PASTE=1
+```
+
+Set `VOICE_COMMAND_AUTO_PASTE=0` if you want the app to only copy to the clipboard and never trigger a paste shortcut automatically.
 
 ### Fallback Behavior
 

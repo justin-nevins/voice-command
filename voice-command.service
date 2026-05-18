@@ -11,8 +11,10 @@ WorkingDirectory=/home/justin/projects/voice-command
 ExecStart=/home/justin/projects/voice-command/venv/bin/python /home/justin/projects/voice-command/voice_command.py
 Restart=on-failure
 RestartSec=5
-Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=%t
+# DISPLAY / WAYLAND_DISPLAY / XAUTHORITY come from the user manager.
+# Push current session env in once with:
+#   systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_SESSION_TYPE
 EnvironmentFile=/home/justin/projects/voice-command/.env
 
 [Install]

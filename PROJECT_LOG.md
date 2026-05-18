@@ -108,3 +108,77 @@ Verification:
   - "I'm using Ghosty..." copied to clipboard and logged `Typed via ydotool fallback`.
   - "I think that is working." copied to clipboard and logged `Typed via ydotool fallback`.
 - Current working behavior: final text is copied to the clipboard, then auto-typed with `ydotool type --file`; manual Control-Shift-V remains available as fallback.
+
+## 2026-04-10 - Hotkey Relocation
+
+User-reported behavior:
+
+- Page Up / Page Down / End hotkeys interfere with document navigation because pressing them moves the cursor or scroll position before dictation starts.
+- Preferred replacement cluster is right-side modifier keys, with `Fn` acceptable only if the system can actually see it as an input event.
+
+Changes made:
+
+- Replaced the default hotkeys in `voice_command.py` with less disruptive right-side keys:
+  - dictate: `KEY_RIGHTALT`
+  - summarize: `KEY_RIGHTCTRL`
+  - prompt: `KEY_MENU`
+- Added environment overrides:
+  - `VOICE_COMMAND_DICTATE_KEY`
+  - `VOICE_COMMAND_SUMMARIZE_KEY`
+  - `VOICE_COMMAND_PROMPT_KEY`
+- Added startup logging so the service prints the active hotkey bindings on launch.
+- Updated `README.md` to document the new defaults and note that `Fn` often is not exposed to `evdev` on Linux.
+
+Verification:
+
+- `/home/justin/projects/voice-command/venv/bin/python -m py_compile /home/justin/projects/voice-command/voice_command.py /home/justin/projects/voice-command/detect_key.py` passed.
+
+Open follow-up:
+
+- Need one live test to confirm `Right Alt`, `Right Ctrl`, and `Menu/Application` do not trigger unwanted UI behavior in the user's current apps.
+- If the user still wants `Fn`, run `detect_key.py` and confirm whether that keyboard firmware exposes an `evdev` key event for it.
+
+## 2026-04-10 - Hotkey Test Status
+
+User test results:
+
+- `Right Alt` dictate hotkey is working and is the primary path the user cares about.
+- `Right Ctrl` summarize hotkey is functional.
+- `Menu/Application` prompt hotkey does not currently return output.
+
+Decision:
+
+- Do not investigate prompt mode yet. Leave the prompt-button issue for a later pass when the user has time to test further.
+
+Open follow-up:
+
+- When revisiting prompt mode, start by checking whether recording triggers on `KEY_MENU`, then inspect service logs for the prompt-builder path and any Groq/API timeout or output issues.
+
+## 2026-04-21 - Clipboard Mode Delivery Fix
+
+User-reported behavior:
+
+- Dictation text is correct on the clipboard and manual `Ctrl+V` paste works.
+- Auto-delivery produces corrupted gibberish in Telegram and Claude Code.
+
+Investigation:
+
+- `journalctl --user -u voice-command --since '2 hours ago' --no-pager` showed the long failing dictation was transcribed and polished correctly, then delivered as `Typed via ydotool fallback`, then copied cleanly to the clipboard.
+- Current `VOICE_COMMAND_OUTPUT_MODE=clipboard` behavior was still auto-typing text with `ydotool` before copying to the clipboard, which explains why manual paste was correct while live typing was corrupted in some apps.
+- Local `wtype` man page confirms it supports modifier/key sequences (`-M`, `-k`, `-m`), which is sufficient for a real paste chord like `Ctrl+V`.
+
+Changes made:
+
+- Changed clipboard mode to copy first, then attempt a real paste shortcut through `wtype` instead of synthetic text typing through `ydotool`.
+- Added `VOICE_COMMAND_PASTE_SHORTCUT` with default `ctrl+v`.
+- Added `VOICE_COMMAND_AUTO_PASTE` so clipboard copy can be left manual when desired.
+- Limited mandatory startup tool checks so `ydotool` is only required for non-clipboard typing mode.
+
+Verification:
+
+- `/home/justin/projects/voice-command/venv/bin/python -m py_compile /home/justin/projects/voice-command/voice_command.py` passed.
+
+Open follow-up:
+
+- User should test the default `ctrl+v` auto-paste path in Telegram and Claude Code.
+- If a specific app wants `Ctrl+Shift+V` instead, set `VOICE_COMMAND_PASTE_SHORTCUT=ctrl+shift+v`.

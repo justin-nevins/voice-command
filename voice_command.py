@@ -26,17 +26,32 @@ POLISH_TIMEOUT = 3  # seconds
 WHISPER_MODEL_SIZE = "small"
 OUTPUT_MODE = os.environ.get("VOICE_COMMAND_OUTPUT_MODE", "clipboard").lower()
 CLIPBOARD_VERIFY_TIMEOUT = 2.0
-
-# Key mappings (evdev keycodes)
-DICTATE_KEY = ecodes.KEY_PAGEUP
-SUMMARIZE_KEY = ecodes.KEY_PAGEDOWN
-PROMPT_KEY = ecodes.KEY_END
-
-KEY_NAMES = {
-    DICTATE_KEY: "Page Up (dictate)",
-    SUMMARIZE_KEY: "Page Down (summarize)",
-    PROMPT_KEY: "End (prompt)",
+YDOTOOL_KEY_DELAY_MS = os.environ.get("VOICE_COMMAND_YDOTOOL_KEY_DELAY_MS", "1")
+PASTE_SHORTCUT = os.environ.get("VOICE_COMMAND_PASTE_SHORTCUT", "ctrl+v")
+TERMINAL_PASTE_SHORTCUT = os.environ.get("VOICE_COMMAND_TERMINAL_PASTE_SHORTCUT", "ctrl+shift+v")
+TERMINAL_CLASS_PATTERNS = tuple(
+    p.strip().lower()
+    for p in os.environ.get(
+        "VOICE_COMMAND_TERMINAL_CLASSES",
+        "wezterm,ghostty,kitty,alacritty,xterm,konsole,urxvt,terminator,tilix,foot,gnome-terminal,contour,tabby,hyper,st-256color",
+    ).split(",")
+    if p.strip()
+)
+AUTO_PASTE = os.environ.get("VOICE_COMMAND_AUTO_PASTE", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
 }
+
+def _detect_wayland() -> bool:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    sock = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+    if runtime and (Path(runtime) / sock).exists():
+        return True
+    return os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+
+IS_WAYLAND = _detect_wayland()
 
 # Groq config
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
@@ -57,6 +72,42 @@ recording_stop_event = None
 state_lock = threading.Lock()
 typing_lock = threading.Lock()
 last_type_time = 0.0
+target_window_id = ""  # X11 window id captured at PTT press, used to retarget paste
+
+
+def parse_hotkey(name: str, default_code: int) -> int:
+    """Resolve an evdev key name or numeric code from the environment."""
+    raw_value = os.environ.get(name, "").strip()
+    if not raw_value:
+        return default_code
+
+    normalized = raw_value.upper()
+    if normalized.isdigit():
+        return int(normalized)
+    if not normalized.startswith("KEY_"):
+        normalized = f"KEY_{normalized}"
+
+    code = getattr(ecodes, normalized, None)
+    if code is None:
+        print(
+            f"Warning: {name}={raw_value!r} is not a known evdev key; using {ecodes.KEY[default_code]}.",
+            flush=True,
+        )
+        return default_code
+    return code
+
+
+# Key mappings (evdev keycodes)
+# Default to right-side modifier/menu keys so dictation doesn't move the cursor in documents.
+DICTATE_KEY = parse_hotkey("VOICE_COMMAND_DICTATE_KEY", ecodes.KEY_RIGHTALT)
+SUMMARIZE_KEY = parse_hotkey("VOICE_COMMAND_SUMMARIZE_KEY", ecodes.KEY_RIGHTCTRL)
+PROMPT_KEY = parse_hotkey("VOICE_COMMAND_PROMPT_KEY", ecodes.KEY_MENU)
+
+KEY_NAMES = {
+    DICTATE_KEY: f"{ecodes.KEY[DICTATE_KEY]} (dictate)",
+    SUMMARIZE_KEY: f"{ecodes.KEY[SUMMARIZE_KEY]} (summarize)",
+    PROMPT_KEY: f"{ecodes.KEY[PROMPT_KEY]} (prompt)",
+}
 
 
 def local_preprocess(text: str) -> str:
@@ -239,7 +290,10 @@ def load_model():
     print(f"Loading faster-whisper ({WHISPER_MODEL_SIZE})...", flush=True)
     whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
     print("Whisper model loaded.", flush=True)
-    print("Ready! Hold Page Up to dictate, Page Down to summarize, End for prompt builder.", flush=True)
+    print(
+        "Ready! Hold the configured hotkeys to dictate, summarize, or build a prompt.",
+        flush=True,
+    )
 
 
 def start_recording(stop_event: threading.Event, mode: str):
@@ -299,9 +353,7 @@ def type_text(text: str, keyboard_dev=None):
         last_type_time = now
 
         if OUTPUT_MODE == "clipboard":
-            if copy_to_clipboard(text):
-                type_with_ydotool(text)
-                send_notification(text)
+            deliver_via_clipboard(text)
             return
 
         try:
@@ -323,7 +375,11 @@ def type_text(text: str, keyboard_dev=None):
             print(f"⚠️ Typing failed: {e}", flush=True)
 
 def copy_to_clipboard(text: str) -> bool:
-    """Copy text to the Wayland clipboard."""
+    """Copy text to the system clipboard (Wayland or X11)."""
+    return _copy_wayland(text) if IS_WAYLAND else _copy_x11(text)
+
+
+def _copy_wayland(text: str) -> bool:
     try:
         proc = subprocess.Popen(
             ["wl-copy", "--type", "text/plain"],
@@ -368,6 +424,44 @@ def copy_to_clipboard(text: str) -> bool:
         return False
 
 
+def _copy_x11(text: str) -> bool:
+    # xclip -in keeps running to OWN the selection (X11 selections are owner-based),
+    # so we can't subprocess.run() and wait for it. Spawn detached, write+close stdin,
+    # then poll xclip -out to verify the selection took.
+    try:
+        proc = subprocess.Popen(
+            ["xclip", "-selection", "clipboard", "-in"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(text.encode("utf-8"))
+        proc.stdin.close()
+
+        deadline = time.monotonic() + CLIPBOARD_VERIFY_TIMEOUT
+        last_error = ""
+        while time.monotonic() < deadline:
+            result = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-out"],
+                timeout=0.5,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if result.returncode == 0 and result.stdout.decode("utf-8", errors="replace") == text:
+                print("Copied to clipboard", flush=True)
+                return True
+            last_error = result.stderr.decode("utf-8", errors="ignore").strip()
+            time.sleep(0.05)
+
+        print(f"⚠️ Clipboard did not verify before timeout: {last_error or 'clipboard still stale'}", flush=True)
+        return False
+    except Exception as e:
+        print(f"⚠️ Clipboard copy failed: {e}", flush=True)
+        return False
+
+
 def send_notification(text: str):
     """Show a short desktop notification with clipboard status."""
     preview = text if len(text) <= 120 else text[:117] + "..."
@@ -382,6 +476,147 @@ def send_notification(text: str):
         pass
 
 
+def copy_and_notify(text: str):
+    """Copy text for manual fallback after automatic delivery."""
+    if copy_to_clipboard(text):
+        send_notification(text)
+
+
+def paste_clipboard() -> bool:
+    """Paste the current clipboard into the focused app (Wayland or X11)."""
+    if not AUTO_PASTE:
+        print("Auto-paste disabled; leaving text on clipboard", flush=True)
+        return False
+    return _paste_wayland() if IS_WAYLAND else _paste_x11()
+
+
+def _paste_wayland() -> bool:
+    if not any((Path(d) / "wtype").exists() for d in os.environ.get("PATH", "").split(":")):
+        print("wtype not available; leaving text on clipboard", flush=True)
+        return False
+
+    tokens = [token.strip().lower() for token in PASTE_SHORTCUT.split("+") if token.strip()]
+    if not tokens:
+        print("Invalid paste shortcut; leaving text on clipboard", flush=True)
+        return False
+
+    modifiers = {"shift", "capslock", "ctrl", "logo", "win", "alt", "altgr"}
+    args = ["wtype"]
+    for token in tokens[:-1]:
+        if token not in modifiers:
+            print(f"Unsupported paste modifier '{token}'; leaving text on clipboard", flush=True)
+            return False
+        args.extend(["-M", token])
+    args.extend(["-k", tokens[-1]])
+    for token in reversed(tokens[:-1]):
+        args.extend(["-m", token])
+
+    try:
+        subprocess.run(
+            args,
+            check=True,
+            timeout=2,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        print(f"Pasted from clipboard via {PASTE_SHORTCUT}", flush=True)
+        return True
+    except subprocess.CalledProcessError as e:
+        stderr = (e.stderr or "").strip()
+        print(f"⚠️ Auto-paste failed: {stderr or f'exit {e.returncode}'}", flush=True)
+    except Exception as e:
+        print(f"⚠️ Auto-paste failed: {e}", flush=True)
+    return False
+
+
+def _capture_active_window() -> str:
+    """Snapshot the currently-focused X11 window so we can retarget paste later."""
+    if IS_WAYLAND:
+        return ""
+    try:
+        result = subprocess.run(
+            ["xdotool", "getactivewindow"],
+            timeout=0.5,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _window_class(window_id: str) -> str:
+    """Return the lowercased WM_CLASS of an X11 window, or '' if unknown."""
+    if not window_id:
+        return ""
+    try:
+        result = subprocess.run(
+            ["xprop", "-id", window_id, "WM_CLASS"],
+            timeout=0.5,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return result.stdout.lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _is_terminal_window(window_id: str) -> bool:
+    cls = _window_class(window_id)
+    return any(p in cls for p in TERMINAL_CLASS_PATTERNS)
+
+
+def _paste_x11() -> bool:
+    if not any((Path(d) / "xdotool").exists() for d in os.environ.get("PATH", "").split(":")):
+        print("xdotool not available; leaving text on clipboard", flush=True)
+        return False
+
+    shortcut = TERMINAL_PASTE_SHORTCUT if _is_terminal_window(target_window_id) else PASTE_SHORTCUT
+    tokens = [token.strip() for token in shortcut.split("+") if token.strip()]
+    if not tokens:
+        print("Invalid paste shortcut; leaving text on clipboard", flush=True)
+        return False
+    chord = "+".join(tokens)
+
+    # If we captured a window at PTT press, refocus it before sending the paste
+    # chord so the keystroke can't land in whatever the user clicked into next.
+    if target_window_id:
+        args = ["xdotool", "windowactivate", "--sync", target_window_id,
+                "key", "--clearmodifiers", chord]
+    else:
+        args = ["xdotool", "key", "--clearmodifiers", chord]
+
+    try:
+        subprocess.run(
+            args,
+            check=True,
+            timeout=2,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        print(f"Pasted from clipboard via {PASTE_SHORTCUT}", flush=True)
+        return True
+    except subprocess.CalledProcessError as e:
+        stderr = (e.stderr or "").strip()
+        print(f"⚠️ Auto-paste failed: {stderr or f'exit {e.returncode}'}", flush=True)
+    except Exception as e:
+        print(f"⚠️ Auto-paste failed: {e}", flush=True)
+    return False
+
+
+def deliver_via_clipboard(text: str):
+    """Copy text, then try a real paste shortcut without synthetic typing."""
+    if copy_to_clipboard(text):
+        if not paste_clipboard():
+            send_notification(text)
+
+
 def type_with_ydotool(text: str):
     """Fallback path for compositors that block wtype."""
     temp_path = None
@@ -391,14 +626,14 @@ def type_with_ydotool(text: str):
             temp_path = f.name
 
         result = subprocess.run(
-            ["ydotool", "type", "--key-delay", "4", "--file", temp_path],
+            ["ydotool", "type", "--key-delay", YDOTOOL_KEY_DELAY_MS, "--file", temp_path],
             timeout=max(5, len(text) // 20 + 2),
             capture_output=True,
             text=True,
         )
         if result.returncode == 0:
             print("Typed via ydotool fallback", flush=True)
-            return
+            return True
         err = (result.stderr or result.stdout or "").strip()
         print(f"⚠️ ydotool typing failed: {err or f'exit {result.returncode}'}", flush=True)
     except Exception as e:
@@ -406,6 +641,7 @@ def type_with_ydotool(text: str):
     finally:
         if temp_path:
             Path(temp_path).unlink(missing_ok=True)
+    return False
 
 
 def transcribe_and_type(audio_data, mode: str):
@@ -485,8 +721,9 @@ def main():
         print()
 
     # Check for Wayland tools
-    tools = ["wl-copy", "wl-paste", "ydotool"]
+    tools = ["wl-copy", "wl-paste"]
     if OUTPUT_MODE != "clipboard":
+        tools.append("ydotool")
         tools.append("wtype")
     if any((Path(d) / "notify-send").exists() for d in os.environ.get("PATH", "").split(":")):
         pass
@@ -497,6 +734,10 @@ def main():
 
     load_model()
     print(f"Output mode: {OUTPUT_MODE}", flush=True)
+    print("Hotkeys:", flush=True)
+    print(f"  Dictate: {KEY_NAMES[DICTATE_KEY]}", flush=True)
+    print(f"  Summarize: {KEY_NAMES[SUMMARIZE_KEY]}", flush=True)
+    print(f"  Prompt: {KEY_NAMES[PROMPT_KEY]}", flush=True)
 
     keyboard_devs = find_keyboard_devices()
     print("Listening on keyboards:", flush=True)
@@ -530,6 +771,8 @@ def main():
                             recording = True
                             held_device = dev.path
                             held_key = event.code
+                            global target_window_id
+                            target_window_id = _capture_active_window()
                             if event.code == SUMMARIZE_KEY:
                                 active_mode = "summarize"
                             elif event.code == PROMPT_KEY:
