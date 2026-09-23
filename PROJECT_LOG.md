@@ -1,5 +1,14 @@
 # Voice Command Project Log
 
+## 2026-09-22 - Doris speech inventory and Nanosamur.ai comparison
+
+- Read-only investigation confirmed active local small/CPU/int8 dictation with Groq transcript cleanup; separate large-v3 local API and Deepgram Nova-3 recording transcriber also run on Doris. The hotkey service uses its own small model.
+- Doris has Ryzen AI Max+ 395 / Radeon 8060S AMD graphics. Nanosamur.ai's supplied NVIDIA Compose evaluator is not a direct hardware fit; its default medium Whisper is not an established accuracy upgrade over the existing large-v3 option.
+- Verified source boundaries: Community Edition lacks workflow execution/webhook delivery services. Current realtime source has a CPU path, but full-stack AMD operation remains untested.
+- Commands/checks: systemd user state, process inventory, hardware/PCI inventory, Docker container listing, current Python source, local Whisper health/OpenAPI, pinned upstream Compose/docs/provider source review. No speech service changed and no audio benchmark ran.
+- Detailed report: `/home/justin/projects/nexmem/docs/research/2026-09-22-doris-speech-nanosamurai.md`.
+- Open: establish raw accuracy/latency baselines, verify large-v3 effective precision (startup environment names are ignored by installed server package), identify API consumers, and test whisper.cpp Vulkan compatibility before a full platform pilot.
+
 ## 2026-04-10
 
 Purpose: establish a durable project log so future Codex sessions can quickly catch up before changing the voice command program.
